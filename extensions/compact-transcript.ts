@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import {
 	AssistantMessageComponent,
 	CONFIG_DIR_NAME,
+	CustomMessageComponent,
 	getAgentDir,
 	getMarkdownTheme,
 	ToolExecutionComponent,
@@ -1185,7 +1186,55 @@ function patchAssistantMessageComponent() {
 	proto[ASSISTANT_PATCH_KEY] = { originalUpdateContent };
 }
 
+const BACKGROUND_PATCH_KEY = Symbol.for("pi-compact-transcript.background-patch");
+const BACKGROUND_NOTIFICATION = "background-task-notification";
+const backgroundColors = {
+	completed: "success",
+	failed: "error",
+	killed: "warning",
+} as const;
+
+type BackgroundTask = {
+	id: string;
+	status: keyof typeof backgroundColors;
+	name?: string;
+	description?: string;
+	exitCode?: number | null;
+	error?: string;
+};
+
+function backgroundTaskLine(task: BackgroundTask, theme: Theme): string {
+	const color = backgroundColors[task.status];
+	const hasFailureCode = task.status === "failed" && typeof task.exitCode === "number";
+	const exit = hasFailureCode ? ` · exit ${task.exitCode}` : "";
+	const status = theme.fg(color, `◆ bg ${task.status}${exit}`);
+	const name = oneLine(task.name) || oneLine(task.description);
+	const label = theme.fg("dim", oneLine(`${task.id} ${name}`));
+	const error = oneLine(task.error);
+	const showError = error && error !== `Exited with code ${task.exitCode}`;
+	const detail = showError ? theme.fg("error", ` · ${error}`) : "";
+	return `${status} ${label}${detail}`;
+}
+
+function patchBackgroundNotifications() {
+	const proto = CustomMessageComponent.prototype as any;
+	const originalRender = proto[BACKGROUND_PATCH_KEY] ?? proto.render;
+	proto[BACKGROUND_PATCH_KEY] = originalRender;
+	proto.render = function render(width: number) {
+		const theme = state.currentTheme;
+		const isBackground = this.message?.customType === BACKGROUND_NOTIFICATION;
+		const compact = isBackground && this._expanded === false && isEnabled();
+		if (!compact || !theme) return originalRender.call(this, width);
+
+		const task: BackgroundTask | undefined = this.message.details;
+		const supported = task?.id && typeof task.id === "string" && Object.hasOwn(backgroundColors, task.status);
+		if (!supported) return originalRender.call(this, width);
+		return [truncateToWidth(backgroundTaskLine(task, theme), width, theme.fg("dim", "…"))];
+	};
+}
+
 function patchRenderers() {
+	patchBackgroundNotifications();
 	patchToolExecutionComponent();
 	patchAssistantMessageComponent();
 }
