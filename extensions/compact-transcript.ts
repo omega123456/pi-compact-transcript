@@ -28,7 +28,27 @@ type CompactTranscriptConfig = {
 	highlightToolActions: boolean;
 };
 
+const CODEMODE = "codemode";
+
+type ScriptState = {
+	children: Map<string, ToolInfo>;
+	calls?: CallSnapshot[];
+	failure?: string;
+	finished: boolean;
+};
+
+type CallSnapshot = {
+	id?: string;
+	name: string;
+	args?: string;
+	status: "running" | "ok" | "error" | "cancelled";
+	durationMs?: number;
+	error?: string;
+};
+
 type ToolInfo = {
+	script?: ScriptState;
+	endedAt?: number;
 	id: string;
 	name: string;
 	args: any;
@@ -253,6 +273,8 @@ const PATH_ARG_KEYS = new Set(["path", "file_path", "filePath", "file"]);
 
 function previewFor(name: string, args: any): string {
 	switch (name) {
+		case CODEMODE:
+			return CODEMODE;
 		case "bash":
 			return `$ ${oneLine(args?.command || "...")}`;
 		case "read": {
@@ -554,18 +576,155 @@ function currentThoughtLine(toolCallId: string, theme: Theme): string {
 }
 
 function upsertToolInfo(id: string, name: string, args: any, invalidate?: () => void): ToolInfo {
-	let info = state.toolsById.get(id);
-	if (!info) {
-		info = { id, name, args, preview: previewFor(name, args) };
-		state.toolsById.set(id, info);
-	}
-	info.name = name;
-	info.args = args;
-	info.preview = previewFor(name, args);
-	info.writeLines = isWriteTool(name) && typeof args?.content === "string" ? lineCount(args.content) : undefined;
-	if (isEditTool(name) && !info.diffStats) info.diffStats = diffStatsFromArgs(args);
+	const preview = toolPreview(id, name, args);
+	const info = state.toolsById.get(id) ?? preview;
+	preview.diffStats = info.diffStats ?? preview.diffStats;
+	Object.assign(info, preview);
+	if (name === CODEMODE) info.script ??= { children: new Map(), finished: false };
+	state.toolsById.set(id, info);
 	if (invalidate) info.invalidate = invalidate;
 	return info;
+}
+
+function toolPreview(id: string, name: string, args: any): ToolInfo {
+	const hasContent = isWriteTool(name) && typeof args?.content === "string";
+	return {
+		id, name, args,
+		preview: previewFor(name, args),
+		writeLines: hasContent ? lineCount(args.content) : undefined,
+		diffStats: isEditTool(name) ? diffStatsFromArgs(args) : undefined,
+	};
+}
+
+function scriptParent(parentId?: string) {
+	if (!parentId) return;
+	const parent = state.toolsById.get(parentId);
+	if (parent?.script) return { parent: parent, script: parent.script };
+}
+
+type ChildEvent = { parentToolCallId?: string; toolCallId: string; toolName: string; args?: unknown };
+
+function trackChild(event: ChildEvent, result?: any, finished = false, failed = false): boolean {
+	const owner = scriptParent(event.parentToolCallId);
+	if (!owner) return false;
+	const { parent, script } = owner;
+	if (script.finished) return true;
+	const id = event.toolCallId;
+	const child = script.children.get(id) ?? toolPreview(id, event.toolName, event.args);
+	child.startedAt ??= Date.now();
+	child.running = !finished;
+	child.isError = failed;
+	if (finished) {
+		child.endedAt = Date.now();
+		child.durationMs = child.endedAt - child.startedAt;
+	}
+	child.result = resultPreview(result);
+	child.diffStats = failed ? undefined : diffStatsFromResult(result) ?? child.diffStats;
+	script.children.set(id, child);
+	parent.invalidate?.();
+	return true;
+}
+
+function parsePreview(value: unknown) {
+	if (typeof value !== "string") return;
+	try {
+		const args = JSON.parse(value);
+		if (args && typeof args === "object") return args;
+	} catch {
+		return undefined;
+	}
+}
+
+function snapshotChild(script: ScriptState, call: CallSnapshot, index: number): ToolInfo {
+	const live = call.id ? script.children.get(call.id) : undefined;
+	const args = live?.args ?? parsePreview(call.args);
+	const child = live ?? toolPreview(String(index), call.name, args);
+	const failed = call.status === "error" || call.status === "cancelled";
+	const error = isNonEmptyString(call.error) ? call.error : child.result || call.status;
+	return {
+		...child,
+		preview: args ? child.preview : call.name,
+		running: call.status === "running" && !script.finished,
+		isError: failed,
+		result: failed ? error : child.result,
+		diffStats: failed ? undefined : child.diffStats,
+		durationMs: Number.isFinite(call.durationMs) ? call.durationMs : child.durationMs,
+	};
+}
+
+function scriptOperations(script: ScriptState): ToolInfo[] {
+	if (!script.calls?.length) return Array.from(script.children.values());
+	return script.calls.map((call, index) => snapshotChild(script, call, index));
+}
+
+function scriptError(result: any): string {
+	const content = Array.isArray(result?.content) ? result.content : [];
+	const output = content.map((part: any) => part?.text).join("\n");
+	const message = output.split("Script error:").at(-1)?.trim().split("\n")[0];
+	return message?.replace(/^Error:\s*/, "") || "failed";
+}
+
+function readScriptResult(script: ScriptState, result: any, failed: boolean) {
+	const calls = result?.details?.calls;
+	if (Array.isArray(calls)) {
+		script.calls = calls.filter(call => isNonEmptyString(call?.name) && ["running", "ok", "error", "cancelled"].includes(call.status));
+	}
+	if (failed) script.failure = scriptError(result);
+}
+
+function independentFailure(script: ScriptState, operations: ToolInfo[]) {
+	if (!script.failure) return false;
+	return !operations.some(child => child.isError && child.result?.replace(/^Error:\s*/, "") === script.failure);
+}
+
+function finishScript(script: ScriptState) {
+	if (script.finished) return;
+	script.finished = true;
+	const operations = scriptOperations(script);
+	for (const child of operations) {
+		recordToolStart(child.name, child.args);
+		if (child.isError) state.runStats.failedCount++;
+	}
+	const countParent = !operations.length || independentFailure(script, operations);
+	if (!countParent) return;
+	recordToolStart(CODEMODE, {});
+	if (script.failure) state.runStats.failedCount++;
+}
+
+function groupedOperation(group: ToolInfo[]): ToolInfo {
+	const last = group[group.length - 1];
+	if (group.length === 1) return last;
+	const running = group.some(child => child.running);
+	const starts = group.map(child => child.startedAt ?? NaN);
+	const ends = group.map(child => child.endedAt ?? NaN);
+	const elapsed = Math.max(...ends) - Math.min(...starts);
+	return {
+		...last,
+		burstCount: group.length,
+		running: running,
+		result: running ? undefined : last.result,
+		durationMs: Number.isFinite(elapsed) ? elapsed : undefined,
+	};
+}
+
+function groupOperations(operations: ToolInfo[]) {
+	const groups: ToolInfo[][] = [];
+	for (const child of operations) {
+		const previous = groups.at(-1);
+		const repeats = previous && previous[0].name === child.name && !previous[0].isError && !child.isError;
+		if (repeats) previous.push(child);
+		if (!repeats) groups.push([child]);
+	}
+	return groups.map(groupedOperation);
+}
+
+function scriptRows(parent: ToolInfo, script: ScriptState): ToolInfo[] {
+	const operations = scriptOperations(script);
+	const rows = groupOperations(operations);
+	const waiting = parent.running && !operations.some(child => child.running);
+	const showParent = !rows.length || waiting || independentFailure(script, operations);
+	if (showParent) rows.push({ ...parent, result: script.failure, isError: !!script.failure });
+	return rows;
 }
 
 function recordToolStart(name: string, args: any) {
@@ -585,7 +744,7 @@ function recordToolStart(name: string, args: any) {
 function joinBurst(info: ToolInfo) {
 	const previous = state.currentBurst[state.currentBurst.length - 1];
 
-	if (!isEnabled()) {
+	if (!isEnabled() || info.script) {
 		state.currentBurst = [];
 		return;
 	}
@@ -611,7 +770,7 @@ function beginTool(id: string, name: string, args: any) {
 	info.startedAt = Date.now();
 	state.runningToolIds.add(id);
 	ensureBlinkTimer();
-	recordToolStart(name, args);
+	if (!info.script) recordToolStart(name, args);
 	joinBurst(info);
 	anchorCurrentThoughtTo(info);
 	// The component may already be on screen from argument streaming; repaint
@@ -650,7 +809,13 @@ function updateToolResult(toolCallId: string, result: any, isError = false, isPa
 		if (state.currentBurst.includes(info) && state.currentBurst.length > 1) {
 			info.burstDurationMs = state.currentBurst.reduce((total, tool) => total + (tool.durationMs ?? 0), 0);
 		}
-		if (isError) state.runStats.failedCount++;
+		if (isError && !info.script) state.runStats.failedCount++;
+	}
+	if (info.script) {
+		readScriptResult(info.script, result, isError);
+		if (!isPartial) finishScript(info.script);
+		info.invalidate?.();
+		return;
 	}
 	applyResult(info, result, isError, isPartial);
 	// A failure ends the current burst so the red row stays visible and the
@@ -659,20 +824,7 @@ function updateToolResult(toolCallId: string, result: any, isError = false, isPa
 	info.invalidate?.();
 }
 
-function compactToolLine(
-	toolCallId: string,
-	name: string,
-	args: any,
-	theme: Theme,
-	invalidate?: () => void,
-	result?: any,
-	isError = false,
-	isPartial = false,
-): string {
-	if (!state.toolsById.has(toolCallId)) hydrateTool(toolCallId, name, args, isError);
-	const info = upsertToolInfo(toolCallId, name, args, invalidate);
-	applyResult(info, result, isError, isPartial);
-	if (info.hidden) return "";
+function compactToolLine(info: ToolInfo, theme: Theme, hasResult: boolean): string {
 
 	const isBurst = (info.burstCount ?? 1) > 1;
 	const durationText = formatDuration((isBurst ? (info.burstDurationMs ?? info.durationMs) : info.durationMs) ?? 0);
@@ -688,7 +840,7 @@ function compactToolLine(
 	const marker = statusMarker(theme, {
 		running: info.running,
 		isError: info.isError,
-		hasResult: result != null || !!info.result,
+		hasResult: hasResult || !!info.result,
 	});
 	const color = info.isError ? "muted" : "dim";
 	const prefix = isBurst ? `${info.burstCount}× ` : "";
@@ -771,7 +923,8 @@ function patchToolExecutionComponent() {
 			hydrateTool(this.toolCallId, this.toolName, this.args, this.result?.isError ?? false);
 		}
 		const info = upsertToolInfo(this.toolCallId, this.toolName, this.args, invalidate);
-		applyResult(info, this.result, this.result?.isError ?? false, this.isPartial);
+		if (!info.script) applyResult(info, this.result, this.result?.isError ?? false, this.isPartial);
+		if (info.script && !info.startedAt) readScriptResult(info.script, this.result, this.result?.isError);
 
 		if (!isEnabled() || this.expanded) {
 			setToolHidden(info, false);
@@ -796,23 +949,19 @@ function patchToolExecutionComponent() {
 			return originalUpdateDisplay.call(this);
 		}
 
-		const line = compactToolLine(
-			this.toolCallId,
-			this.toolName,
-			this.args,
-			theme,
-			invalidate,
-			this.result,
-			this.result?.isError ?? false,
-			this.isPartial,
-		);
-
-		if (!line) {
+		if (info.hidden) {
 			this.__compactTranscriptHidden = true;
 			return;
 		}
 
-		this.selfRenderContainer.addChild(cachedLine(line, theme.fg("dim", "…")));
+		const rows = info.script ? scriptRows(info, info.script) : [info];
+		this.__compactTranscriptRowCount = rows.length;
+		for (const row of rows) {
+			const completedOperation = row.name !== CODEMODE && !row.running;
+			const hasResult = this.result != null || completedOperation && !!info.script;
+			const line = compactToolLine(row, theme, hasResult);
+			this.selfRenderContainer.addChild(cachedLine(line, theme.fg("dim", "…")));
+		}
 		const thoughtLine = currentThoughtLine(this.toolCallId, theme);
 		if (thoughtLine) {
 			this.selfRenderContainer.addChild(cachedLine(thoughtLine, theme.fg("dim", "…")));
@@ -833,7 +982,8 @@ function patchToolExecutionComponent() {
 			if (this.hideComponent || this.__compactTranscriptHidden) return undefined;
 			if (!this.__compactTranscriptForceSelf) return originalHandleMouse.call(this, event);
 			// Only the tool row toggles; the thought ticker below it does not.
-			if (event?.y !== 0 || event.type !== "click" || event.button !== "left" || !this.result) return undefined;
+			const onTool = event?.y >= 0 && event.y < this.__compactTranscriptRowCount;
+			if (!onTool || event.type !== "click" || event.button !== "left" || !this.result) return undefined;
 			this.setExpanded(!this.expanded);
 			return { handled: true };
 		};
@@ -1286,16 +1436,19 @@ export default function compactTranscript(pi: ExtensionAPI) {
 
 	pi.on("tool_execution_start", (event, ctx) => {
 		captureTheme(ctx);
+		if (trackChild(event)) return;
 		beginTool(event.toolCallId, event.toolName, event.args);
 	});
 
 	pi.on("tool_execution_update", (event, ctx) => {
 		captureTheme(ctx);
+		if (trackChild(event, event.partialResult)) return;
 		updateToolResult(event.toolCallId, event.partialResult, false, true);
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
 		captureTheme(ctx);
+		if (trackChild(event, event.result, true, event.isError)) return;
 		updateToolResult(event.toolCallId, event.result, event.isError, false);
 	});
 }
