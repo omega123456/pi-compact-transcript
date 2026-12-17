@@ -1,6 +1,6 @@
 {
   "name": "@omega123/pi-compact-transcript",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Compact tool previews and thinking summaries for Pi, with individual operations inside Codemode scripts.",
   "type": "module",
   "scripts": {
