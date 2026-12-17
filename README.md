@@ -15,12 +15,25 @@ A compact transcript extension for [pi](https://pi.dev).
 What it does:
 
 - Highlights agent commentary with an accent-colored left rail and a blank line before the tools below it, preserving Markdown formatting. Final answers stay unframed.
-- Collapses each ordinary tool call and its result into a dimmed one-line preview with a status diamond: blinking gray `◆` while running, green on success, red on failure. Failed previews retain higher-contrast text. Durations show at a second or longer.
+- Shows one line for a running or successful call. The status diamond `◆` blinks gray while the tool runs. It turns green on success or red on failure. Durations show at a second or longer.
+- Shows the reason for a failure on a separate line so a long command cannot hide it. The labels distinguish `USAGE LIMIT`, `RATE LIMITED`, `DENIED`, `BLOCKED`, `CANCELLED`, and `FAILED`.
 - Consecutive uses of the same tool coalesce into a single row, e.g. `◆ 4× read src/foo.ts {12 lines · 8s}`. Edit and write previews show git-style counts such as `{+3/-1}` and `{+42/-0}` with additions in green and deletions in red; no diff content is rendered. Failed tools always get their own visible row.
-- Each agent run ends with a one-line summary, e.g. `Read 6 files, edited 2, ran 3 commands, 1 failed · 42s`.
+- For runs with at least two calls, the summary counts blocked calls separately, for example `Read 6 files, ran 3 commands, 2 blocked, 1 failed · 42s`. A blocked call does not count as work that ran or as a failure.
 - Suppresses `Thinking...` markers when thinking is hidden.
 - Works with custom/external tools from other extensions; unknown tools preview their most meaningful string argument (command, code, query, path, url, ...) instead of raw JSON.
 - Expanded tool output still uses pi's original renderer, so pi's normal tool expansion works when details matter.
+
+## Repeated failures
+
+If consecutive calls fail for the same reason, each action stays visible. One notice below the last action gives the count and the reason. For example, if Auto Mode cannot assess two calls because Codex reached its usage limit, neither tool runs:
+
+```text
+◆ Agent Record durable assistant decisions
+◆ $ pnpm exec prettier --write src/components/…
+  └─ USAGE LIMIT  2 calls blocked. Codex usage limit reached.
+```
+
+Click an action to see its original result. A click on the shared notice expands the last action.
 
 ## Codemode
 

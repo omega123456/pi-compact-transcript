@@ -75,8 +75,8 @@ for (const scenario of [
 		const calls = [read, failed, read, { ...shell, status: "cancelled" }, { name: "models.classify", status: "ok" }];
 		const text = `Output:\nScript error:\nError: ${scenario.error}\n    at example\n\nTool calls made before the failure`;
 		await transcript.finish("parent", { details: { calls }, isError: !!scenario.error, content: [{ type: "text", text }] });
-		const expected = ["◆ read file.ts", "◆ read file.ts {Missing file}", "◆ read file.ts", "◆ $ git status {cancelled}", "◆ models.classify"];
-		if (scenario.independent) expected.push("◆ codemode {Invalid input}");
+		const expected = ["◆ read file.ts", "◆ read file.ts", "  └─ FAILED  Missing file", "◆ read file.ts", "◆ $ git status", "  └─ CANCELLED  Call cancelled.", "◆ models.classify"];
+		if (scenario.independent) expected.push("◆ codemode", "  └─ FAILED  Invalid input");
 		assert.deepEqual(lines(component), expected);
 		await transcript.emit("agent_end");
 		const totals = transcript.entries.find(entry => entry.type === summary)!.data;
@@ -132,7 +132,8 @@ test("childless scripts count once and failed edits retain their error instead o
 	const component = await transcript.start("edit", "codemode", script);
 	const args = JSON.stringify({ path: "file", edits: [{ oldText: "old", newText: "new" }] });
 	await transcript.finish("edit", { details: { calls: [{ ...failed, name: "edit", args }] } });
-	assert.match(row(component), /<error>◆ <\/error>.*Missing file/);
+	assert.match(lines(component)[0], /<error>◆ <\/error>/);
+	assert.match(lines(component)[1], /Missing file/);
 	await transcript.emit("agent_end");
 	const totals = transcript.entries.find(entry => entry.type === summary)!.data;
 	assert.equal(totals.others, 1);

@@ -32,7 +32,7 @@ test("each multi-tool run appends a summary of what it did", async (t) => {
 		assert.deepEqual(h.entries.filter((entry) => entry.type === SUMMARY), [{
 			type: SUMMARY,
 			// Files are counted once, however often they were touched.
-			data: { reads: 2, edits: 2, commands: 2, others: 1, failed: 1, durationMs: 42_000 },
+			data: { reads: 2, edits: 2, commands: 2, others: 1, failed: 1, blocked: 0, durationMs: 42_000 },
 		}]);
 	} finally {
 		await h.emit("session_shutdown");

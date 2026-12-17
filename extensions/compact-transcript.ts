@@ -10,6 +10,7 @@ import { type Component, Markdown, Spacer, Text, truncateToWidth } from "@earend
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { classifyFailure, failureLine, type Failure } from "./failures.ts";
 
 // Older versions of this extension wrote a footer status under this key; it is
 // kept only to clear that status once per session for users upgrading in place.
@@ -34,6 +35,7 @@ type ScriptState = {
 	children: Map<string, ToolInfo>;
 	calls?: CallSnapshot[];
 	failure?: string;
+	diagnostic?: Failure;
 	finished: boolean;
 };
 
@@ -63,6 +65,10 @@ type ToolInfo = {
 	diffStats?: DiffStats;
 	result?: string;
 	isError?: boolean;
+	failure?: Failure;
+	noticeCount?: number;
+	neighbors?: ToolInfo[];
+	groupKey?: string;
 	invalidate?: () => void;
 };
 
@@ -74,6 +80,7 @@ type RunStats = {
 	commandCount: number;
 	otherCount: number;
 	failedCount: number;
+	blockedCount: number;
 };
 
 type DiffStats = {
@@ -87,6 +94,7 @@ type SummaryData = {
 	commands: number;
 	others: number;
 	failed: number;
+	blocked: number;
 	durationMs: number;
 };
 
@@ -94,6 +102,7 @@ type RuntimeState = {
 	config: CompactTranscriptConfig;
 	toolsById: Map<string, ToolInfo>;
 	currentBurst: ToolInfo[];
+	neighbors?: ToolInfo[];
 	hiddenToolIds: Set<string>;
 	runningToolIds: Set<string>;
 	agentActive: boolean;
@@ -134,6 +143,7 @@ function newRunStats(): RunStats {
 		commandCount: 0,
 		otherCount: 0,
 		failedCount: 0,
+		blockedCount: 0,
 	};
 }
 
@@ -393,6 +403,7 @@ function resultPreview(result: any, isPartial = false): string {
 }
 
 function resetToolRun() {
+	state.neighbors = undefined;
 	state.toolsById = new Map();
 	state.currentBurst = [];
 	state.hiddenToolIds = new Set();
@@ -433,7 +444,8 @@ function applyResult(info: ToolInfo, result: any, isError: boolean, isPartial: b
 	if (suffix) info.result = suffix;
 	// A final result without text replaces the "running" placeholder.
 	else if (!isPartial) info.result = undefined;
-	if (isError) {
+	if (isError && !isPartial) {
+		info.failure = classifyFailure(result);
 		info.isError = true;
 		// A failed tool always gets its own visible row, even if a burst had
 		// hidden it; render it as itself rather than as a burst summary.
@@ -619,6 +631,7 @@ function trackChild(event: ChildEvent, result?: any, finished = false, failed = 
 		child.durationMs = child.endedAt - child.startedAt;
 	}
 	child.result = resultPreview(result);
+	if (failed && finished) child.failure = classifyFailure(result);
 	child.diffStats = failed ? undefined : diffStatsFromResult(result) ?? child.diffStats;
 	script.children.set(id, child);
 	parent.invalidate?.();
@@ -647,6 +660,7 @@ function snapshotChild(script: ScriptState, call: CallSnapshot, index: number): 
 		running: call.status === "running" && !script.finished,
 		isError: failed,
 		result: failed ? error : child.result,
+		failure: failed ? child.failure ?? classifyFailure(call) : undefined,
 		diffStats: failed ? undefined : child.diffStats,
 		durationMs: Number.isFinite(call.durationMs) ? call.durationMs : child.durationMs,
 	};
@@ -669,7 +683,10 @@ function readScriptResult(script: ScriptState, result: any, failed: boolean) {
 	if (Array.isArray(calls)) {
 		script.calls = calls.filter(call => isNonEmptyString(call?.name) && ["running", "ok", "error", "cancelled"].includes(call.status));
 	}
-	if (failed) script.failure = scriptError(result);
+	if (!failed) return;
+	script.failure = scriptError(result);
+	const wrapped = result?.content?.some((part: any) => part.text?.includes("Script error:"));
+	script.diagnostic = classifyFailure(wrapped ? { error: script.failure } : result);
 }
 
 function independentFailure(script: ScriptState, operations: ToolInfo[]) {
@@ -681,14 +698,10 @@ function finishScript(script: ScriptState) {
 	if (script.finished) return;
 	script.finished = true;
 	const operations = scriptOperations(script);
-	for (const child of operations) {
-		recordToolStart(child.name, child.args);
-		if (child.isError) state.runStats.failedCount++;
-	}
+	for (const child of operations) recordOutcome(child);
 	const countParent = !operations.length || independentFailure(script, operations);
 	if (!countParent) return;
-	recordToolStart(CODEMODE, {});
-	if (script.failure) state.runStats.failedCount++;
+	recordOutcome({ name: CODEMODE, args: {}, failure: script.diagnostic });
 }
 
 function groupedOperation(group: ToolInfo[]): ToolInfo {
@@ -723,13 +736,20 @@ function scriptRows(parent: ToolInfo, script: ScriptState): ToolInfo[] {
 	const rows = groupOperations(operations);
 	const waiting = parent.running && !operations.some(child => child.running);
 	const showParent = !rows.length || waiting || independentFailure(script, operations);
-	if (showParent) rows.push({ ...parent, result: script.failure, isError: !!script.failure });
+	for (const row of rows) row.groupKey = row.failure?.key;
+	groupNotices(rows);
+	if (showParent) rows.push({ ...parent, result: script.failure, failure: script.diagnostic, isError: !!script.failure });
 	return rows;
 }
 
-function recordToolStart(name: string, args: any) {
-	const base = name.split(".").pop() ?? name;
+function recordOutcome({ name, args, failure }: Pick<ToolInfo, "name" | "args" | "failure">) {
 	state.runStats.toolCount++;
+	if (failure?.blocked) {
+		state.runStats.blockedCount++;
+		return;
+	}
+	if (failure) state.runStats.failedCount++;
+	const base = name.split(".").pop() ?? name;
 	if (base === "read") {
 		if (isNonEmptyString(args?.path)) state.runStats.readFiles.add(args.path);
 	} else if (base === "edit" || base === "write") {
@@ -770,7 +790,6 @@ function beginTool(id: string, name: string, args: any) {
 	info.startedAt = Date.now();
 	state.runningToolIds.add(id);
 	ensureBlinkTimer();
-	if (!info.script) recordToolStart(name, args);
 	joinBurst(info);
 	anchorCurrentThoughtTo(info);
 	// The component may already be on screen from argument streaming; repaint
@@ -809,15 +828,18 @@ function updateToolResult(toolCallId: string, result: any, isError = false, isPa
 		if (state.currentBurst.includes(info) && state.currentBurst.length > 1) {
 			info.burstDurationMs = state.currentBurst.reduce((total, tool) => total + (tool.durationMs ?? 0), 0);
 		}
-		if (isError && !info.script) state.runStats.failedCount++;
 	}
 	if (info.script) {
-		readScriptResult(info.script, result, isError);
+		readScriptResult(info.script, result, isError && !isPartial);
 		if (!isPartial) finishScript(info.script);
 		info.invalidate?.();
 		return;
 	}
 	applyResult(info, result, isError, isPartial);
+	if (!isPartial && !info.endedAt) {
+		info.endedAt = Date.now();
+		recordOutcome(info);
+	}
 	// A failure ends the current burst so the red row stays visible and the
 	// next tool starts a fresh count.
 	if (isError) state.currentBurst = [];
@@ -834,7 +856,8 @@ function compactToolLine(info: ToolInfo, theme: Theme, hasResult: boolean): stri
 			? formatDiffStats({ additions: info.writeLines, deletions: 0 })
 			: "";
 	const stats = editStats || writeStats;
-	const inner = [info.result ? oneLine(info.result) : "", durationText].filter(Boolean).join(" · ");
+	const previewResult = info.failure ? "" : oneLine(info.result ?? "");
+	const inner = [previewResult, durationText].filter(Boolean).join(" · ");
 	const status = stats ? ` {${stats}}` : inner ? ` {${inner}}` : info.running ? " {running}" : "";
 	const details = `${info.preview}${status}`;
 	const marker = statusMarker(theme, {
@@ -872,16 +895,50 @@ function compactToolLine(info: ToolInfo, theme: Theme, hasResult: boolean): stri
 	);
 }
 
-// A one-line component that truncates once per width. Every transcript row is
-// rendered on every frame, so re-truncating ANSI-styled text each time adds up.
+function groupNotices(rows: ToolInfo[], current?: ToolInfo) {
+	const changed: ToolInfo[] = [];
+	let count = 0;
+	for (const [index, row] of rows.entries()) {
+		const next = rows[index + 1];
+		const continues = row.groupKey && row.groupKey === next?.groupKey;
+		count++;
+		const noticeCount = continues ? 0 : count;
+		if (!continues) count = 0;
+		if ((row.noticeCount ?? 1) !== noticeCount && row !== current) changed.push(row);
+		row.noticeCount = noticeCount;
+	}
+	for (const row of changed) row.invalidate?.();
+}
+
+function updateNeighbors(info: ToolInfo, compact: boolean) {
+	if (!info.neighbors) {
+		state.neighbors ??= [];
+		info.neighbors = state.neighbors;
+		info.neighbors.push(info);
+	}
+	const key = compact ? info.failure?.key : undefined;
+	if (key === info.groupKey) return;
+	info.groupKey = key;
+	groupNotices(info.neighbors, info);
+}
+
+function endToolSequence() {
+	state.neighbors = undefined;
+	state.currentBurst = [];
+}
+
 function cachedLine(text: string, ellipsis: string): Component {
+	return cachedWidthLine(width => truncateToWidth(text, Math.max(0, width), ellipsis));
+}
+
+function cachedWidthLine(renderLine: (width: number) => string): Component {
 	let cachedWidth = -1;
 	let cached: string[] = [];
 	return {
 		render(width: number) {
 			if (width !== cachedWidth) {
 				cachedWidth = width;
-				cached = [truncateToWidth(text, Math.max(0, width), ellipsis)];
+				cached = [renderLine(width)];
 			}
 			return cached;
 		},
@@ -926,7 +983,9 @@ function patchToolExecutionComponent() {
 		if (!info.script) applyResult(info, this.result, this.result?.isError ?? false, this.isPartial);
 		if (info.script && !info.startedAt) readScriptResult(info.script, this.result, this.result?.isError);
 
-		if (!isEnabled() || this.expanded) {
+		const compact = isEnabled() && !this.expanded;
+		updateNeighbors(info, compact);
+		if (!compact) {
 			setToolHidden(info, false);
 			this.__compactTranscriptForceSelf = false;
 			this.__compactTranscriptHidden = false;
@@ -961,6 +1020,10 @@ function patchToolExecutionComponent() {
 			const hasResult = this.result != null || completedOperation && !!info.script;
 			const line = compactToolLine(row, theme, hasResult);
 			this.selfRenderContainer.addChild(cachedLine(line, theme.fg("dim", "…")));
+			const count = row.noticeCount ?? 1;
+			if (!row.failure || !count) continue;
+			this.selfRenderContainer.addChild(cachedWidthLine(failureLine(row.failure, count, theme)));
+			this.__compactTranscriptRowCount++;
 		}
 		const thoughtLine = currentThoughtLine(this.toolCallId, theme);
 		if (thoughtLine) {
@@ -1078,7 +1141,7 @@ function patchAssistantMessageComponent() {
 		if (!this.hideThinkingBlock) {
 			const result = originalUpdateContent.call(this, message, isStreaming);
 			// Assistant text ends a tool burst, as in the hidden-thinking path below.
-			if (message.content.some((c: any) => c.type === "text" && c.text?.trim())) state.currentBurst = [];
+			if (message.content.some((c: any) => c.type === "text" && c.text?.trim())) endToolSequence();
 			frameCommentary(this, message);
 			return result;
 		}
@@ -1099,7 +1162,7 @@ function patchAssistantMessageComponent() {
 		// Assistant text ends a tool burst. The live path also does this via
 		// message_update events; doing it here too keeps hydrated history from
 		// grouping tool rows across turn boundaries.
-		state.currentBurst = [];
+		endToolSequence();
 
 		this.contentContainer.addChild(new Spacer(1));
 		for (const content of texts) {
@@ -1151,14 +1214,15 @@ function refreshTranscript() {
 	ui?.requestRender?.();
 }
 
-function summaryLine(data: SummaryData): string {
+function summaryLine(data: SummaryData, theme: Theme): string {
 	const plural = (count: number) => (count === 1 ? "" : "s");
 	const parts: string[] = [];
 	if (data.reads) parts.push(`read ${data.reads} file${plural(data.reads)}`);
 	if (data.edits) parts.push(`edited ${data.edits} file${plural(data.edits)}`);
 	if (data.commands) parts.push(`ran ${data.commands} command${plural(data.commands)}`);
 	if (data.others) parts.push(`${data.others} other tool${plural(data.others)}`);
-	if (data.failed) parts.push(`${data.failed} failed`);
+	if (data.blocked) parts.push(theme.fg("warning", `${data.blocked} blocked`));
+	if (data.failed) parts.push(theme.fg("error", `${data.failed} failed`));
 	if (parts.length === 0) return "";
 	const text = parts.join(", ");
 	const capitalized = text[0].toUpperCase() + text.slice(1);
@@ -1175,6 +1239,7 @@ function normalizeSummary(input: unknown): SummaryData {
 		commands: num(source.commands),
 		others: num(source.others),
 		failed: num(source.failed),
+		blocked: num(source.blocked),
 		durationMs: num(source.durationMs),
 	};
 }
@@ -1190,6 +1255,7 @@ function appendRunSummary(pi: ExtensionAPI) {
 		commands: stats.commandCount,
 		others: stats.otherCount,
 		failed: stats.failedCount,
+		blocked: stats.blockedCount,
 		durationMs: Date.now() - stats.startedAt,
 	};
 	pi.appendEntry(SUMMARY_ENTRY_TYPE, data);
@@ -1365,7 +1431,8 @@ export default function compactTranscript(pi: ExtensionAPI) {
 	pi.registerEntryRenderer<SummaryData>(SUMMARY_ENTRY_TYPE, (entry, _options, theme) => {
 		// Summaries are still recorded while hidden, so they reappear if switched back on.
 		if (state.config.summaryStyle === "off") return undefined;
-		const line = summaryLine(normalizeSummary(entry.data));
+		state.neighbors = undefined;
+		const line = summaryLine(normalizeSummary(entry.data), theme);
 		if (!line) return undefined;
 		if (state.config.summaryStyle === "quote") {
 			return new Markdown(`> ${line}`, 0, 0, getMarkdownTheme());
@@ -1407,7 +1474,7 @@ export default function compactTranscript(pi: ExtensionAPI) {
 
 	pi.on("agent_end", (_event, _ctx) => {
 		state.agentActive = false;
-		state.currentBurst = [];
+		endToolSequence();
 		clearCurrentThought();
 		state.runningToolIds.clear();
 		stopBlinkTimer();
@@ -1430,8 +1497,13 @@ export default function compactTranscript(pi: ExtensionAPI) {
 			// Visible assistant text ends the current tool burst. Do not split on
 			// text_start alone: some providers create empty text blocks before a
 			// tool-only turn, and those blocks are hidden from the transcript.
-			state.currentBurst = [];
+			endToolSequence();
 		}
+	});
+
+	pi.on("message_start", event => {
+		const role = event.message.role;
+		if (role !== "assistant" && role !== "toolResult") endToolSequence();
 	});
 
 	pi.on("tool_execution_start", (event, ctx) => {

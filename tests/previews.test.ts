@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import test from "node:test";
-import { harness, row, stripTags, tagTheme } from "./helpers.ts";
+import { harness, lines, row, stripTags, tagTheme } from "./helpers.ts";
 
 test("each built-in tool gets a recognizable one-line preview", async () => {
 	const h = harness();
@@ -148,7 +148,7 @@ test("edit and write rows show git-style line counts instead of output", async (
 		await h.assistantText();
 		const failed = await h.start("failed", "write", { path: "d.ts", content: "x\n" });
 		await h.finish("failed", { isError: true, content: [{ type: "text", text: "EACCES" }] });
-		assert.equal(row(failed), "◆ write d.ts {EACCES}", "a failed write shows its error, not counts");
+		assert.deepEqual(lines(failed), ["◆ write d.ts", "  └─ FAILED  EACCES"]);
 	} finally {
 		await h.emit("session_shutdown");
 	}
@@ -186,9 +186,12 @@ test("the status marker shows running, success and failure", async () => {
 		await h.assistantText();
 		const failed = await h.start("failed", "bash", { command: "false" });
 		await h.finish("failed", { isError: true, content: [{ type: "text", text: "exit 1" }] });
-		assert.ok(row(failed).startsWith("<error>◆ </error>"), "failure: red");
-		assert.ok(row(failed).includes("<muted>"), "failed rows keep higher-contrast text");
-		assert.equal(stripTags(row(failed)), "◆ $ false {exit 1}");
+		const [action, notice] = lines(failed);
+		assert.ok(action.startsWith("<error>◆ </error>"));
+		assert.ok(action.includes("<muted>"));
+		assert.match(notice, /<error>FAILED<\/error>/);
+		assert.equal(stripTags(action), "◆ $ false");
+		assert.equal(stripTags(notice), "  └─ FAILED  exit 1");
 	} finally {
 		await h.emit("session_shutdown");
 	}
