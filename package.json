@@ -3,6 +3,10 @@
   "version": "1.0.0",
   "description": "Compact tool previews and thinking summaries for Pi, with individual operations inside Codemode scripts.",
   "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "release": "node --experimental-strip-types scripts/release.ts"
+  },
   "license": "MIT",
   "author": "Alan Hagedorn <avhagedorn@gmail.com>",
   "repository": {
